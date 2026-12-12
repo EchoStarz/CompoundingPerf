@@ -6,9 +6,9 @@ per-frame code. Bench instrumentation compiles in with `-p:Bench=true` on both p
 ## Build + deploy a bench pair
 
 ```
-dotnet build CompoundingPerf.csproj -c Release -p:SkipDeploy=true -p:Bench=true
+dotnet build CompoundingPerf.csproj -c Release -p:SkipDeploy=true -p:CleanBuildOutput=false -p:Bench=true
 dotnet build client/CompoundingPerf.Client.csproj -c Release -p:SkipDeploy=true -p:Bench=true
-# copy server DLL  -> <install>/SPT/user/mods/CompoundingPerf/
+# copy server DLL  -> <install>/SPT_Runtime/user/mods/CompoundingPerf/
 # copy client DLL  -> <install>/BepInEx/plugins/CompoundingPerf.Client/
 ```
 

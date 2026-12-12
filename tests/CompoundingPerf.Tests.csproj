@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -18,7 +18,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\CompoundingPerf.csproj" />
+    <!-- Keep the server's bin\/obj\ while it's built as a reference: this project copies
+         CompoundingPerf.dll out of its bin\ after the reference build finishes. -->
+    <ProjectReference Include="..\CompoundingPerf.csproj" AdditionalProperties="CleanBuildOutput=false" />
   </ItemGroup>
 
 </Project>

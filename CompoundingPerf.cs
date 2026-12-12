@@ -1,61 +1,61 @@
 using System.Reflection;
 using HarmonyLib;
+using SPTarkov.Common.Models.Logging;
 using SPTarkov.DI.Annotations;
 using SPTarkov.Server.Core.DI;
-using SPTarkov.Server.Core.Helpers;
+using SPTarkov.Server.Core.Helpers.Server;
 using SPTarkov.Server.Core.Models.Spt.Mod;
-using SPTarkov.Server.Core.Models.Utils;
-using SPTarkov.Server.Core.Routers;
-using SPTarkov.Server.Core.Servers;
+using SPTarkov.Server.Core.Utils.Cloners;
 using CompoundingPerf.Features;
 using CompoundingPerf.Telemetry;
 
 namespace CompoundingPerf;
 
-/// <summary>SPT 4.0 mod metadata. No package.json — this record replaces it.</summary>
-public record ModMetadata : AbstractModMetadata
+/// <summary>SPT 4.1 mod metadata. No package.json — this record replaces it.</summary>
+public record ModMetadata : IModMetadata
 {
-    public override string ModGuid    { get; init; } = "com.echostarz.compoundingperf";
-    public override string Name       { get; init; } = "CompoundingPerf";
-    public override string Author     { get; init; } = "EchoStarz";
-    public override SemanticVersioning.Version Version    { get; init; } = new("1.3.0");
-    public override SemanticVersioning.Range   SptVersion { get; init; } = new("~4.0.13");
-    public override string License { get; init; } = "MIT";
+    public string ModGuid    { get; init; } = CompoundingPerfMod.ModGuid;
+    public string Name       { get; init; } = "CompoundingPerf";
+    public string Author     { get; init; } = "EchoStarz";
+    public SemanticVersioning.Version Version    { get; init; } = new("1.4.0");
+    public SemanticVersioning.Range   SptVersion { get; init; } = new("~4.1.6");
+    public string License { get; init; } = "MIT";
+    public bool   HasPrepatcher { get; init; } = false;
 
-    public override List<string>?                              Contributors      { get; init; }
-    public override List<string>?                              Incompatibilities { get; init; }
-    public override Dictionary<string, SemanticVersioning.Range>? ModDependencies { get; init; }
-    public override string? Url          { get; init; }
-    public override bool?   IsBundleMod  { get; init; }
+    public List<string>?                                   Contributors      { get; init; }
+    public List<string>?                                   Incompatibilities { get; init; }
+    public Dictionary<string, SemanticVersioning.Range>?   ModDependencies   { get; init; }
+    public string? Url         { get; init; }
+    public bool?   IsBundleMod { get; init; }
 }
 
 /// <summary>
-/// Server-side entry for CompoundingPerf. Reads <c>config.json</c> and turns on the
-/// individual features. S1 (profile-save coalescer) is implemented as a DI override
-/// — see <see cref="CoalescingSaveServer"/> — so this method only needs to flip its
-/// kill-switch flag. S6's GetSecureRandomNumber patch is the only Harmony use.
+/// Server-side entry for CompoundingPerf. Reads <c>config.json</c> and installs the
+/// individual features.
+///
+/// <para><b>SPT 4.1 architecture</b>: 4.1 removed <c>Injectable.TypeOverride</c> and
+/// sealed most core services (SaveServer, RagfairServer, RandomUtil, the websocket
+/// handler…), so the 4.0 DI-subclass approach no longer exists. Every feature is now a
+/// small Harmony patch that defers to vanilla whenever its flag is off. Harmony detours
+/// the method body itself, so internal non-virtual call sites are covered too — which
+/// is what the 4.0 build needed extra "backstop" patches for.</para>
+///
+/// <para>Runs at <see cref="OnLoadOrder.Preload"/> so every patch is live before SPT
+/// loads profiles, starts the save timer, or initialises the flea market. None of the
+/// features touch the database, so they don't need to wait for it.</para>
 /// </summary>
-[Injectable(TypePriority = OnLoadOrder.PostDBModLoader + 50)]
+[Injectable(TypePriority = OnLoadOrder.Preload + 1)]
 public class CompoundingPerfMod(
     ISptLogger<CompoundingPerfMod> logger,
     ModHelper                      modHelper,
-    HttpRouter                     httpRouter,
-    SaveServer                     saveServer) : IOnLoad
+    ICloner                        cloner) : IOnLoad
 {
     public const string ModGuid = "com.echostarz.compoundingperf";
 
-    public Task OnLoad()
+    public Task OnLoadAsync(CancellationToken cancellationToken)
     {
         try
         {
-            // Override self-check (same pattern as the S2 router check below): if another
-            // mod displaced our SaveServer override, S1/S11 silently degrade to vanilla —
-            // say so instead of pretending.
-            if (saveServer is not CoalescingSaveServer)
-            {
-                logger.Warning($"[CompoundingPerf/S1] SaveServer DI override did NOT take — actual type is {saveServer.GetType().FullName}. Save coalescing and dirty-tracking inactive.");
-            }
-
             var modPath = modHelper.GetAbsolutePathToModFolder(Assembly.GetExecutingAssembly());
             var config  = modHelper.GetJsonDataFromFile<CompoundingPerfConfig>(modPath, "config.json");
 
@@ -68,98 +68,47 @@ public class CompoundingPerfMod(
             Features.BenchRecorder.Start(logger, config.MasterEnabled);
 #endif
 
-            // Master A/B switch: when off, leave every feature flag at its inert default
-            // and bail — the DI overrides are all in the container but behave exactly
-            // like their base classes while their flags are false.
+            // Master A/B switch: when off, install nothing — the server is pure vanilla.
             if (!config.MasterEnabled)
             {
                 logger.Warning("[CompoundingPerf] MASTER SWITCH OFF — all optimizations disabled (benchmark baseline mode). Flip MasterEnabled to true to re-enable.");
                 return Task.CompletedTask;
             }
 
-            // S1: pure flag flip — CoalescingSaveServer is already in the DI container.
-            ProfileSaveDebouncer.Apply(config.Server.ProfileSaveDebouncer, logger);
-
-            // S2: configure the DI-overridden router. If our subclass is registered,
-            // the DI container resolved `httpRouter` as a CachingHttpRouter and we can
-            // turn caching on; otherwise the override didn't take and we log a warning.
-            if (httpRouter is CachingHttpRouter cachingRouter)
-            {
-                cachingRouter.Configure(config.Server.ResponseCache);
-                if (config.Server.ResponseCache.Enabled)
-                    logger.Success($"[CompoundingPerf/S2] response cache ACTIVE — {CachingHttpRouter.DefaultCacheablePaths.Count} default paths + {config.Server.ResponseCache.AdditionalPaths.Count} additional");
-                else
-                    logger.Info("[CompoundingPerf/S2] response cache disabled in config");
-
-            }
-            else
-            {
-                logger.Warning($"[CompoundingPerf/S2] HttpRouter DI override did NOT take — actual type is {httpRouter.GetType().FullName}. Response caching inactive.");
-            }
-
             var harmony = new Harmony(ModGuid);
+            var s = config.Server;
 
-            // S6: Harmony patch on the non-virtual GetSecureRandomNumber. The DI override
-            // of RandomUtil (ThreadSafeRandomUtil) was wired up at container build — by
-            // the time OnLoad runs, the container is already resolving RandomUtil
-            // dependencies to our subclass automatically.
-            if (config.Server.ThreadSafeRandom.Enabled)
+            // S1 + S11 share one SaveServer patch set (coalescing and dirty-skip both sit
+            // in front of SaveProfileAsync). Install it if either is on.
+            ProfileSaveDebouncer.Apply(s.ProfileSaveDebouncer, logger);
+            ProfileDirtyTracker.Configure(s.SaveDirtyTracking, logger);
+            if (s.ProfileSaveDebouncer.Enabled || s.SaveDirtyTracking.Enabled)
             {
-                ThreadSafeRandomUtilPatches.Apply(harmony, logger);
-                logger.Success("[CompoundingPerf/S6] thread-safe RandomUtil ACTIVE — DI override + GetSecureRandomNumber patched");
-            }
-            else
-            {
-                logger.Info("[CompoundingPerf/S6] thread-safe RandomUtil disabled in config");
+                SaveServerPatches.Apply(harmony, logger);
             }
 
-            // S7/S9: the DI overrides only catch external virtual call sites — the real
-            // callers are internal non-virtual `call` instructions, so the load-bearing
-            // interception is a Harmony detour on the base method body (flag-gated).
-            ResponseSanitizerPatch.Apply(harmony, logger);
-            FastCompressionPatch.Apply(harmony, logger);
-
-            // S7/S8/S9 flag flips.
-            FastHttpResponseUtil.IsEnabled = config.Server.ResponseSanitizer.Enabled;
-            logger.Success(config.Server.ResponseSanitizer.Enabled
-                ? "[CompoundingPerf/S7] response sanitizer ACTIVE — single-pass ClearString replaces five regex passes"
-                : "[CompoundingPerf/S7] response sanitizer disabled in config");
-
-            CalmRagfairServer.IsEnabled = config.Server.RagfairCalmUpdates.Enabled;
-            logger.Success(config.Server.RagfairCalmUpdates.Enabled
-                ? "[CompoundingPerf/S8] calm ragfair updates ACTIVE — offer expiry runs without vanilla's forced blocking GC"
-                : "[CompoundingPerf/S8] calm ragfair updates disabled in config");
-
-            FastCompressionHttpListener.Level = FastCompressionHttpListener.ParseLevel(config.Server.FastCompression.Level);
-            FastCompressionHttpListener.IsEnabled = config.Server.FastCompression.Enabled;
-            logger.Success(config.Server.FastCompression.Enabled
-                ? $"[CompoundingPerf/S9] fast response compression ACTIVE — zlib level {FastCompressionHttpListener.Level} (vanilla: SmallestSize)"
-                : "[CompoundingPerf/S9] fast response compression disabled in config");
-
-            // S10: pure flag flip — the three ThreadSafe* cache overrides are already
-            // in the DI container; this turns their gates on.
-            ThreadSafeCaches.Apply(config.Server.ThreadSafeCaches, logger);
-
-            // S11: dirty-skip for profile saves. Marking happens in CachingHttpRouter,
-            // skipping happens in CoalescingSaveServer — both already in the container.
-            if (config.Server.SaveDirtyTracking.Enabled)
+            // S2 + S11 request marking share the HttpRouter patch.
+            ResponseCache.Configure(s.ResponseCache);
+            if (s.ResponseCache.Enabled || s.SaveDirtyTracking.Enabled)
             {
-                ProfileDirtyTracker.ForceSaveIntervalSeconds = Math.Max(10, config.Server.SaveDirtyTracking.ForceSaveIntervalSeconds);
-                ProfileDirtyTracker.IsEnabled = true;
-                logger.Success($"[CompoundingPerf/S11] save dirty-tracking ACTIVE — clean sessions skip serialization (force-save every {ProfileDirtyTracker.ForceSaveIntervalSeconds}s)");
+                ResponseCachePatch.Apply(harmony, logger);
             }
-            else
+            logger.Info(s.ResponseCache.Enabled
+                ? $"[CompoundingPerf/S2] response cache ACTIVE — {ResponseCache.DefaultCacheablePaths.Count} default paths + {s.ResponseCache.AdditionalPaths.Count} additional (string responses only; SPT 4.1 streams the large static payloads itself)"
+                : "[CompoundingPerf/S2] response cache disabled in config");
+
+            CalmRagfair.Apply(s.RagfairCalmUpdates, harmony, logger);                // S8
+            FastCompression.Apply(s.FastCompression, harmony, logger);               // S9
+            ThreadSafeCaches.Apply(s.ThreadSafeCaches, harmony, logger);             // S10
+            IsolatedBotRandomisation.Apply(s.IsolatedBotRandomisation, cloner, harmony, logger); // S12
+            CalmNotifier.Apply(s.CalmNotifier, harmony, logger);                     // S13
+
+            // S6 (ThreadSafeRandom), S7 (ResponseSanitizer) and S13's websocket half were
+            // fixed upstream in SPT 4.1 — their config keys are accepted but ignored.
+            if (s.ThreadSafeRandom.Enabled || s.ResponseSanitizer.Enabled)
             {
-                ProfileDirtyTracker.IsEnabled = false;
-                logger.Info("[CompoundingPerf/S11] save dirty-tracking disabled in config");
+                logger.Info("[CompoundingPerf] ThreadSafeRandom / ResponseSanitizer are no longer needed on SPT 4.1 (fixed upstream) — those config keys are ignored");
             }
-
-            // S12: pure flag flip — IsolatedBotRandomisationHelper is already in the container.
-            IsolatedBotRandomisation.Apply(config.Server.IsolatedBotRandomisation, logger);
-
-            // S13: pure flag flip — CalmWebSocketHandler + CalmNotifierController are
-            // already in the container.
-            CalmNotifier.Apply(config.Server.CalmNotifier, logger);
 
             logger.Success("[CompoundingPerf] server-side features loaded");
         }

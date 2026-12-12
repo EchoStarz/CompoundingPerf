@@ -14,7 +14,7 @@
     <RootNamespace>CompoundingPerf.Client</RootNamespace>
     <AssemblyName>CompoundingPerf.Client</AssemblyName>
 
-    <SptRoot Condition="'$(SptRoot)' == ''">C:\SPT</SptRoot>
+    <SptRoot Condition="'$(SptRoot)' == ''">C:\Users\Haze_of_dream\AppData\Roaming\SPT 4.1.6</SptRoot>
 
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>

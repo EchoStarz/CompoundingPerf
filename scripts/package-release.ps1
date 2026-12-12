@@ -8,7 +8,7 @@
     manually over the SPT install root). Since 1.3 the mod is SERVER-ONLY — no client
     plugin ships:
 
-        SPT/user/mods/CompoundingPerf/
+        SPT_Runtime/user/mods/CompoundingPerf/
             CompoundingPerf.dll
             config.json
 
@@ -51,7 +51,7 @@ Step "Packaging CompoundingPerf v$Version"
 
 # 1. Clean Release builds (no live deploy — packaging must not depend on a running install)
 Step 'Building server (Release)'
-& dotnet build (Join-Path $RepoRoot 'CompoundingPerf.csproj') -c Release -p:SkipDeploy=true --nologo | Out-Null
+& dotnet build (Join-Path $RepoRoot 'CompoundingPerf.csproj') -c Release -p:SkipDeploy=true -p:CleanBuildOutput=false --nologo | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Server build failed' }
 OK 'server build ok'
 
@@ -70,7 +70,7 @@ OK 'tests pass'
 # 2. Stage the archive layout
 $stage = Join-Path $RepoRoot 'dist\stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-$serverDir = Join-Path $stage 'SPT\user\mods\CompoundingPerf'
+$serverDir = Join-Path $stage 'SPT_Runtime\user\mods\CompoundingPerf'
 New-Item -ItemType Directory -Force $serverDir | Out-Null
 
 Copy-Item (Join-Path $RepoRoot 'bin\Release\CompoundingPerf\CompoundingPerf.dll') $serverDir

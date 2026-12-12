@@ -4,3 +4,8 @@ dist/
 *.user
 .vs/
 .idea/
+CompoundingPerf.csproj
+CompoundingPerf.csproj
+CompoundingPerf.csproj.Backup.tmp
+CompoundingPerf.sln
+.gitignore

@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.4.0 — SPT 4.1.6 / FIKA 2.4.6
+
+Port to SPT 4.1.6 (`net10.0`, `SPTushonka.*` 4.1.6 packages, HarmonyX 2.16.1).
+
+**Architecture**
+- SPT 4.1 removed DI `TypeOverride` and sealed or de-virtualized the services the 4.0
+  build subclassed, so every feature is now a narrow Harmony patch that defers to vanilla
+  when its flag is off. Every patch target is resolved at boot; if one is missing, that
+  feature logs a warning and stays off.
+- Install path is now `SPT_Runtime/user/mods/CompoundingPerf/` (the SPT 4.1 layout).
+
+**Retired (fixed upstream in SPT 4.1)**
+- **S6 ThreadSafeRandomUtil**: `RandomUtil` now uses `RandomNumberGenerator`.
+- **S7 ResponseSanitizer**: `ClearString` is now a single scan.
+- **S13 websocket half**: sends now snapshot sockets under the lock, serialize once and
+  go out asynchronously behind a per-socket gate.
+- Their config keys are still accepted and ignored.
+
+**Ported**
+- S1/S11 (save coalescing, dirty-skip), S2 (response cache), S8 (calm ragfair; now a
+  one-call transpiler), S9 (fast compression), S10 (thread-safe caches), S12 (isolated
+  bot randomisation; the night-raid shared-config bug is still present in 4.1.6), S13
+  (`/notify` long-poll; vanilla still pins a thread with `Thread.Sleep`).
+- S10's `ItemBaseClassService` readers now take vanilla's own `_itemBaseClassesLock`, so
+  they're coherent with vanilla's writer.
+
+**FIKA 2.4.6**
+- S11 now marks cross-player writes that the 4.0 marker couldn't see:
+  - FIKA's player-to-player chat writes the recipient's mailbox via
+    `SaveServer.GetProfiles()`, not `GetProfile(id)`.
+  - Mail delivered from outside routed requests, e.g. FIKA's web API
+    (`fika/api/senditem`, `senditemtoall`), now marks the recipient. These endpoints don't
+    save the recipient explicitly, so before this an offline recipient's mail waited for
+    the force-save interval.
+  - Timer-driven mail (insurance returns, flea sales) is covered by the same marker.
+- No FIKA route overlaps the response cache, and none of FIKA's patches target a method
+  this mod patches.
+
 ## 1.3.0 — 2026-06-20
 
 The big one. Four new optimizations, two removals, the FIKA crash fix, and a pass to
