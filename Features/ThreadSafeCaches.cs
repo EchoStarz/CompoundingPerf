@@ -1,11 +1,9 @@
-using SPTarkov.DI.Annotations;
-using SPTarkov.Server.Core.Helpers;
+using System.Reflection;
+using HarmonyLib;
+using SPTarkov.Common.Models.Logging;
+using SPTarkov.Server.Core.Helpers.Profile;
 using SPTarkov.Server.Core.Models.Common;
-using SPTarkov.Server.Core.Models.Eft.Common.Tables;
-using SPTarkov.Server.Core.Models.Utils;
-using SPTarkov.Server.Core.Servers;
-using SPTarkov.Server.Core.Services;
-using SPTarkov.Server.Core.Utils.Cloners;
+using SPTarkov.Server.Core.Services.Items;
 using CompoundingPerf.Telemetry;
 
 namespace CompoundingPerf.Features;
@@ -14,226 +12,145 @@ namespace CompoundingPerf.Features;
 /// S10 — Thread-safety hardening for three SPT cache services whose plain
 /// (non-concurrent) collections are written at runtime while other threads read them.
 ///
-/// <para>All three follow the same pattern and the same fix. The pattern: a cache
-/// backed by <c>Dictionary</c>/<c>HashSet</c>, populated lazily or appended on a
-/// cache miss, with either no lock at all or a lock held only by writers (which
-/// protects nothing — readers racing a writer is the hazard). The concurrency is
-/// not hypothetical: ragfair offer generation fans out across
-/// <c>Task.Factory.StartNew</c> tasks that price items via
-/// <c>HandbookHelper.GetTemplatePrice</c> (which WRITES on each miss), and
+/// <para>The pattern (still present in 4.1.6, source verified): a cache backed by
+/// <c>Dictionary</c>/<c>HashSet</c>, populated lazily or appended on a miss, with either
+/// no lock at all or a lock held only by the writer (which protects nothing — readers
+/// racing a writer is the hazard). Ragfair offer generation prices items in parallel via
+/// <c>HandbookHelper.GetTemplatePrice</c>, which WRITES on each miss, and
 /// <c>ItemBaseClassService.ItemHasBaseClass</c> appends to its cache whenever an
 /// un-hydrated template shows up mid-session.</para>
 ///
-/// <para>The fix: each service gets a DI-override subclass whose overrides wrap the
-/// base implementation in a single reentrant gate. Because every external call
-/// dispatches virtually to our override, every touch of the unsafe collection is
-/// serialized — including the base methods' internal calls back into other
-/// overridden members (C# locks are reentrant on the same thread, so the
-/// read-miss → write-through path can't deadlock). No SPT logic is duplicated;
+/// <para>The fix: each entry point that touches the unsafe collection runs under one
+/// reentrant gate per service, taken in a Harmony prefix and released in a finalizer
+/// (which also runs on exceptions). 4.0 did this with DI subclasses; 4.1 made the methods
+/// non-virtual, so they're patched instead. Harmony detours the method bodies, which also
+/// covers the services' internal calls — e.g. <c>InRoubles</c> → <c>GetTemplatePrice</c>
+/// — that the 4.0 subclasses needed extra overrides for. No SPT logic is duplicated;
 /// behavior is identical minus the data race.</para>
-///
-/// <para>This is the same hazard family S6 fixed in <c>RandomUtil</c>, and it
-/// completes the groundwork for parallelizing bot generation in a future version.</para>
 /// </summary>
 public static class ThreadSafeCaches
 {
-    /// <summary>Shared kill-switch for all three overrides. False until OnLoad
-    /// reads the config; while false every override defers straight to base.</summary>
+    /// <summary>Shared kill-switch. While false every gate is a no-op.</summary>
     public static volatile bool IsEnabled;
 
-    public static void Apply(ThreadSafeCachesOptions options, ISptLogger<CompoundingPerfMod> logger)
+    private static readonly object HandbookGate = new();
+    private static readonly object FilterGate = new();
+
+    /// <summary>ItemBaseClassService already locks its writer (<c>AddItemToCache</c>) with
+    /// a private <see cref="Lock"/>. Readers take that SAME lock, so they're coherent with
+    /// vanilla's writer rather than with a parallel lock of our own.</summary>
+    private static readonly AccessTools.FieldRef<ItemBaseClassService, Lock>? BaseClassLock =
+        AccessTools.Field(typeof(ItemBaseClassService), "_itemBaseClassesLock") is { } f && f.FieldType == typeof(Lock)
+            ? AccessTools.FieldRefAccess<ItemBaseClassService, Lock>(f)
+            : null;
+
+    public static void Apply(ThreadSafeCachesOptions options, Harmony harmony, ISptLogger<CompoundingPerfMod> logger)
     {
-        if (options.Enabled)
+        if (!options.Enabled)
         {
-            IsEnabled = true;
-            logger.Success("[CompoundingPerf/S10] thread-safe caches ACTIVE — HandbookHelper, ItemBaseClassService, ItemFilterService gated");
+            logger.Info("[CompoundingPerf/S10] thread-safe caches disabled in config");
+            return;
+        }
+
+        var patched = 0;
+        var missing = new List<string>();
+
+        void Gate(Type type, string name, Type[]? args, string prefix, string finalizer)
+        {
+            MethodBase? m = name.StartsWith("get_")
+                ? AccessTools.PropertyGetter(type, name[4..])
+                : AccessTools.Method(type, name, args);
+            if (m is null)
+            {
+                missing.Add($"{type.Name}.{name}");
+                return;
+            }
+            harmony.Patch(m,
+                prefix:    new HarmonyMethod(typeof(ThreadSafeCaches), prefix),
+                finalizer: new HarmonyMethod(typeof(ThreadSafeCaches), finalizer));
+            patched++;
+        }
+
+        // HandbookHelper: the lazy `??=` hydration getter + the miss-and-write price lookup.
+        // Every other price/category reader goes through the getter or GetTemplatePrice.
+        Gate(typeof(HandbookHelper), "get_HandbookPriceCache", null, nameof(EnterHandbook), nameof(ExitHandbook));
+        Gate(typeof(HandbookHelper), nameof(HandbookHelper.GetTemplatePrice), [typeof(MongoId)], nameof(EnterHandbook), nameof(ExitHandbook));
+
+        // ItemBaseClassService: hydrate (swaps the dictionary unlocked) + the lock-free readers.
+        if (BaseClassLock is null)
+        {
+            missing.Add("ItemBaseClassService._itemBaseClassesLock");
         }
         else
         {
-            IsEnabled = false;
-            logger.Info("[CompoundingPerf/S10] thread-safe caches disabled in config");
+            Gate(typeof(ItemBaseClassService), nameof(ItemBaseClassService.HydrateItemBaseClassCache), [], nameof(EnterBaseClass), nameof(ExitBaseClass));
+            Gate(typeof(ItemBaseClassService), nameof(ItemBaseClassService.ItemHasBaseClass), [typeof(MongoId), typeof(MongoId)], nameof(EnterBaseClass), nameof(ExitBaseClass));
+            Gate(typeof(ItemBaseClassService), nameof(ItemBaseClassService.ItemHasBaseClass), [typeof(MongoId), typeof(IEnumerable<MongoId>)], nameof(EnterBaseClass), nameof(ExitBaseClass));
+            Gate(typeof(ItemBaseClassService), nameof(ItemBaseClassService.GetItemBaseClasses), [typeof(MongoId)], nameof(EnterBaseClass), nameof(ExitBaseClass));
         }
-    }
-}
 
-/// <summary>
-/// Guards <c>HandbookHelper</c>'s price cache: the lazy <c>??=</c> hydration has no
-/// memory barrier, and <c>GetTemplatePrice</c> writes into a plain
-/// <c>Dictionary&lt;MongoId, double&gt;</c> on every cache miss while parallel ragfair
-/// tasks read it.
-/// </summary>
-// Lifetime must match vanilla HandbookHelper ([Injectable(InjectionType.Singleton)]) —
-// Injectable DEFAULTS to Scoped; see CoalescingSaveServer for the failure mode.
-[Injectable(InjectionType.Singleton, TypeOverride = typeof(HandbookHelper), TypePriority = 100)]
-public class ThreadSafeHandbookHelper(
-    ISptLogger<HandbookHelper> logger,
-    DatabaseService            databaseService,
-    ConfigServer               configServer,
-    ICloner                    cloner)
-    : HandbookHelper(logger, databaseService, configServer, cloner)
-{
-    private static readonly object Gate = new();
+        // ItemFilterService: plain HashSets with public append methods and lock-free readers.
+        Gate(typeof(ItemFilterService), nameof(ItemFilterService.IsLootableItemBlacklisted), [typeof(MongoId)], nameof(EnterFilter), nameof(ExitFilter));
+        Gate(typeof(ItemFilterService), nameof(ItemFilterService.IsItemBlacklisted), [typeof(MongoId)], nameof(EnterFilter), nameof(ExitFilter));
+        Gate(typeof(ItemFilterService), nameof(ItemFilterService.AddItemToLootableBlacklistCache), [typeof(IEnumerable<MongoId>)], nameof(EnterFilter), nameof(ExitFilter));
+        Gate(typeof(ItemFilterService), nameof(ItemFilterService.AddItemToBlacklistCache), [typeof(IEnumerable<MongoId>)], nameof(EnterFilter), nameof(ExitFilter));
 
-    protected override LookupCollection HandbookPriceCache
-    {
-        get
+        if (missing.Count > 0)
         {
-            if (!ThreadSafeCaches.IsEnabled)
-            {
-                return base.HandbookPriceCache;
-            }
-
-            // base getter performs the lazy ??= hydration; under the gate it runs once.
-            lock (Gate)
-            {
-                return base.HandbookPriceCache;
-            }
+            logger.Warning($"[CompoundingPerf/S10] not found (vanilla changed?), left ungated: {string.Join(", ", missing)}");
         }
+
+        IsEnabled = true;
+        logger.Success($"[CompoundingPerf/S10] thread-safe caches ACTIVE — {patched} entry points gated across HandbookHelper, ItemBaseClassService, ItemFilterService");
     }
 
-    public override double GetTemplatePrice(MongoId tpl)
+    // __state records whether THIS call took the gate, so a runtime flip of IsEnabled
+    // between prefix and finalizer can never unbalance the lock.
+
+    public static void EnterHandbook(out bool __state)
     {
-        if (!ThreadSafeCaches.IsEnabled)
+        __state = false;
+        if (IsEnabled)
         {
-            return base.GetTemplatePrice(tpl);
+            Monitor.Enter(HandbookGate, ref __state);
+            TelemetryHub.Increment("s10.handbook.gated_calls");
         }
+    }
 
-        lock (Gate)
+    public static Exception? ExitHandbook(bool __state, Exception? __exception)
+    {
+        if (__state) Monitor.Exit(HandbookGate);
+        return __exception;
+    }
+
+    public static void EnterBaseClass(ItemBaseClassService __instance, out bool __state)
+    {
+        __state = false;
+        if (IsEnabled && BaseClassLock is not null)
         {
-            TelemetryHub.Increment("s10.handbook.price_calls");
-            return base.GetTemplatePrice(tpl);
+            BaseClassLock(__instance).Enter(); // System.Threading.Lock is reentrant
+            __state = true;
         }
     }
 
-    // The three methods below reach the price cache through INTERNAL non-virtual calls
-    // to GetTemplatePrice (Roslyn `call` — our override above doesn't intercept those),
-    // so each externally-callable entry point gets its own gate. The lock is reentrant,
-    // so the inner vanilla call running inside is fine.
-
-    public override double GetTemplatePriceForItems(IEnumerable<Item> items)
+    public static Exception? ExitBaseClass(ItemBaseClassService __instance, bool __state, Exception? __exception)
     {
-        if (!ThreadSafeCaches.IsEnabled)
+        if (__state) BaseClassLock!(__instance).Exit();
+        return __exception;
+    }
+
+    public static void EnterFilter(out bool __state)
+    {
+        __state = false;
+        if (IsEnabled)
         {
-            return base.GetTemplatePriceForItems(items);
-        }
-
-        lock (Gate)
-        {
-            return base.GetTemplatePriceForItems(items);
+            Monitor.Enter(FilterGate, ref __state);
         }
     }
 
-    public override double InRoubles(double nonRoubleCurrencyCount, MongoId currencyTypeFrom)
+    public static Exception? ExitFilter(bool __state, Exception? __exception)
     {
-        if (!ThreadSafeCaches.IsEnabled)
-        {
-            return base.InRoubles(nonRoubleCurrencyCount, currencyTypeFrom);
-        }
-
-        lock (Gate)
-        {
-            return base.InRoubles(nonRoubleCurrencyCount, currencyTypeFrom);
-        }
-    }
-
-    public override double FromRoubles(double roubleCurrencyCount, MongoId currencyTypeTo)
-    {
-        if (!ThreadSafeCaches.IsEnabled)
-        {
-            return base.FromRoubles(roubleCurrencyCount, currencyTypeTo);
-        }
-
-        lock (Gate)
-        {
-            return base.FromRoubles(roubleCurrencyCount, currencyTypeTo);
-        }
-    }
-}
-
-/// <summary>
-/// Guards <c>ItemBaseClassService</c>: vanilla locks its writers
-/// (<c>AddItemToCache</c>) but readers (<c>ItemHasBaseClass</c>,
-/// <c>GetItemBaseClasses</c>) touch the same plain Dictionary lock-free — and the
-/// read path itself triggers <c>AddItemToCache</c> on a miss. Routing every entry
-/// point through one reentrant gate serializes the lot; the miss-then-write path
-/// re-enters our overridden <c>AddItemToCache</c> on the same thread, which is fine.
-/// </summary>
-// Lifetime must match vanilla ItemBaseClassService ([Injectable(InjectionType.Singleton)]).
-[Injectable(InjectionType.Singleton, TypeOverride = typeof(ItemBaseClassService), TypePriority = 100)]
-public class ThreadSafeItemBaseClassService(
-    ISptLogger<ItemBaseClassService> logger,
-    DatabaseService                  databaseService,
-    ServerLocalisationService        serverLocalisationService)
-    : ItemBaseClassService(logger, databaseService, serverLocalisationService)
-{
-    private static readonly object Gate = new();
-
-    public override void HydrateItemBaseClassCache()
-    {
-        if (!ThreadSafeCaches.IsEnabled) { base.HydrateItemBaseClassCache(); return; }
-        lock (Gate) { base.HydrateItemBaseClassCache(); }
-    }
-
-    public override void AddItemToCache(MongoId itemTpl)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { base.AddItemToCache(itemTpl); return; }
-        lock (Gate) { base.AddItemToCache(itemTpl); }
-    }
-
-    public override bool ItemHasBaseClass(MongoId itemTpl, MongoId baseClass)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { return base.ItemHasBaseClass(itemTpl, baseClass); }
-        lock (Gate) { return base.ItemHasBaseClass(itemTpl, baseClass); }
-    }
-
-    public override bool ItemHasBaseClass(MongoId itemTpl, IEnumerable<MongoId> baseClasses)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { return base.ItemHasBaseClass(itemTpl, baseClasses); }
-        lock (Gate) { return base.ItemHasBaseClass(itemTpl, baseClasses); }
-    }
-
-    public override HashSet<MongoId> GetItemBaseClasses(MongoId itemTpl)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { return base.GetItemBaseClasses(itemTpl); }
-        lock (Gate) { return base.GetItemBaseClasses(itemTpl); }
-    }
-}
-
-/// <summary>
-/// Guards <c>ItemFilterService</c>'s blacklist HashSets: vanilla lazily populates them
-/// with a check-then-act (<c>if (!cache.Any()) cache.UnionWith(...)</c>) and exposes
-/// append methods, all lock-free on plain HashSets.
-/// </summary>
-// Lifetime must match vanilla ItemFilterService ([Injectable(InjectionType.Singleton)]).
-[Injectable(InjectionType.Singleton, TypeOverride = typeof(ItemFilterService), TypePriority = 100)]
-public class ThreadSafeItemFilterService(
-    ISptLogger<ItemFilterService> logger,
-    ConfigServer                  configServer)
-    : ItemFilterService(logger, configServer)
-{
-    private static readonly object Gate = new();
-
-    public override bool IsLootableItemBlacklisted(MongoId itemKey)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { return base.IsLootableItemBlacklisted(itemKey); }
-        lock (Gate) { return base.IsLootableItemBlacklisted(itemKey); }
-    }
-
-    public override bool IsItemBlacklisted(MongoId tpl)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { return base.IsItemBlacklisted(tpl); }
-        lock (Gate) { return base.IsItemBlacklisted(tpl); }
-    }
-
-    public override void AddItemToLootableBlacklistCache(IEnumerable<MongoId> itemTplsToBlacklist)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { base.AddItemToLootableBlacklistCache(itemTplsToBlacklist); return; }
-        lock (Gate) { base.AddItemToLootableBlacklistCache(itemTplsToBlacklist); }
-    }
-
-    public override void AddItemToBlacklistCache(IEnumerable<MongoId> itemTplsToBlacklist)
-    {
-        if (!ThreadSafeCaches.IsEnabled) { base.AddItemToBlacklistCache(itemTplsToBlacklist); return; }
-        lock (Gate) { base.AddItemToBlacklistCache(itemTplsToBlacklist); }
+        if (__state) Monitor.Exit(FilterGate);
+        return __exception;
     }
 }

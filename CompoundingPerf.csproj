@@ -1,12 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>CompoundingPerf</RootNamespace>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
-    <Version>1.3.0</Version>
+    <Version>1.4.0</Version>
     <OutputPath>bin\$(Configuration)\$(ProjectName)\$(AssemblyName)\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
 
@@ -22,13 +22,13 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="SPTarkov.Common" Version="4.0.13" />
-    <PackageReference Include="SPTarkov.DI" Version="4.0.13" />
-    <PackageReference Include="SPTarkov.Server.Core" Version="4.0.13" />
-    <!-- 0Harmony ships with the SPT server runtime; Lib.Harmony is the standard NuGet
-         that exposes the `HarmonyLib` API we compile against. Marked PrivateAssets
-         so we don't try to copy it next to our DLL — the runtime already has it. -->
-    <PackageReference Include="Lib.Harmony" Version="2.3.3">
+    <PackageReference Include="SPTushonka.Common" Version="4.1.6" />
+    <PackageReference Include="SPTushonka.DI" Version="4.1.6" />
+    <PackageReference Include="SPTushonka.Server.Core" Version="4.1.6" />
+    <!-- The SPT 4.1.6 server ships HarmonyX 2.16.1 as 0Harmony.dll. Compile against the
+         exact same HarmonyX so every API we call is guaranteed to exist at runtime
+         (Lib.Harmony and HarmonyX diverge). Compile-only: never copied next to our DLL. -->
+    <PackageReference Include="HarmonyX" Version="2.16.1">
       <PrivateAssets>all</PrivateAssets>
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
@@ -38,11 +38,12 @@
     <None Update="config.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <InternalsVisibleTo Include="CompoundingPerf.Tests" />
   </ItemGroup>
 
-  <!-- Auto-deploy: copy the server DLL + config.json to the live SPT mods folder. -->
+  <!-- SPT install root (the folder containing SPT_Runtime\). Override with -p:SptRoot=... -->
   <PropertyGroup>
-    <SptRoot Condition="'$(SptRoot)' == ''">C:\SPT</SptRoot>
+    <SptRoot Condition="'$(SptRoot)' == ''">C:\Users\Haze_of_dream\AppData\Roaming\SPT 4.1.6</SptRoot>
   </PropertyGroup>
 
   <!-- Auto-deploy: copy the server DLL + config.json to the live SPT mods folder.
@@ -50,14 +51,46 @@
        holding a file lock — tests + builds still succeed, just no live deploy). -->
   <Target Name="DeployToSpt" AfterTargets="PostBuildEvent" Condition="'$(SkipDeploy)' != 'true'">
     <PropertyGroup>
-      <ServerDeployDir>$(SptRoot)\SPT\user\mods\CompoundingPerf\</ServerDeployDir>
+      <ServerDeployDir>$(SptRoot)\SPT_Runtime\user\mods\CompoundingPerf\</ServerDeployDir>
     </PropertyGroup>
     <MakeDir Directories="$(ServerDeployDir)" />
-    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ServerDeployDir)" SkipUnchangedFiles="false"
-          ContinueOnError="WarnAndContinue" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)\config.json" DestinationFolder="$(ServerDeployDir)" SkipUnchangedFiles="false"
-          ContinueOnError="WarnAndContinue" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ServerDeployDir)" SkipUnchangedFiles="false" ContinueOnError="WarnAndContinue" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\config.json" DestinationFolder="$(ServerDeployDir)" SkipUnchangedFiles="false" ContinueOnError="WarnAndContinue" />
     <Message Text="Deployed $(TargetFileName) + config.json to $(ServerDeployDir)" Importance="high" />
+  </Target>
+
+  <!-- Release zip + build-output cleanup. After every build:
+         dist\CompoundingPerf-<Version>.zip
+           └─ SPT_Runtime\user\mods\CompoundingPerf\
+                ├─ CompoundingPerf.dll
+                └─ config.json
+       then bin\ and obj\ are deleted. Pass -p:CleanBuildOutput=false to keep them (the
+       test project does this for its ProjectReference, and the scripts\ do it because they
+       copy from bin\). Never runs in IDE design-time builds, which need obj\. -->
+  <PropertyGroup>
+    <CleanBuildOutput Condition="'$(CleanBuildOutput)' == ''">true</CleanBuildOutput>
+    <DistDir>$(MSBuildProjectDirectory)\dist\</DistDir>
+    <ModZipStageDir>$(DistDir)stage\</ModZipStageDir>
+    <ModZipFile>$(DistDir)$(AssemblyName)-$(Version).zip</ModZipFile>
+  </PropertyGroup>
+
+  <Target Name="PackageModZip" AfterTargets="Build"
+          Condition="'$(CleanBuildOutput)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <ModZipContentDir>$(ModZipStageDir)SPT_Runtime\user\mods\CompoundingPerf\</ModZipContentDir>
+    </PropertyGroup>
+    <RemoveDir Directories="$(ModZipStageDir)" />
+    <MakeDir Directories="$(ModZipContentDir)" />
+    <Copy SourceFiles="$(TargetPath);$(MSBuildProjectDirectory)\config.json" DestinationFolder="$(ModZipContentDir)" />
+    <ZipDirectory SourceDirectory="$(ModZipStageDir)" DestinationFile="$(ModZipFile)" Overwrite="true" />
+    <RemoveDir Directories="$(ModZipStageDir)" />
+    <Message Text="Packaged $(ModZipFile)" Importance="high" />
+  </Target>
+
+  <Target Name="CleanBuildOutputDirs" AfterTargets="PackageModZip"
+          Condition="'$(CleanBuildOutput)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <RemoveDir Directories="$(MSBuildProjectDirectory)\bin;$(MSBuildProjectDirectory)\obj" ContinueOnError="WarnAndContinue" />
+    <Message Text="Removed bin\ and obj\" Importance="high" />
   </Target>
 
 </Project>

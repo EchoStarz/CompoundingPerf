@@ -1,18 +1,17 @@
-using SPTarkov.Server.Core.Models.Utils;
+using SPTarkov.Common.Models.Logging;
 
 namespace CompoundingPerf.Features;
 
 /// <summary>
-/// S1 control surface — just a kill-switch flag now. The actual coalescing is implemented
-/// by <see cref="CoalescingSaveServer"/>, which SPT.DI registers via <c>TypeOverride</c>.
-/// At construction time the override is in place but inert; this class flips
-/// <see cref="IsEnabled"/> on at <c>OnLoad</c> if the user's config has S1 enabled.
+/// S1 control surface — just a kill-switch flag. The actual coalescing lives in the
+/// <see cref="SaveServerPatches"/> prefix on <c>SaveServer.SaveProfileAsync</c>, which
+/// reads <see cref="IsEnabled"/> on every call.
 /// </summary>
 public static class ProfileSaveDebouncer
 {
-    /// <summary>When true, <see cref="CoalescingSaveServer.SaveProfileAsync"/> routes through
-    /// the trailing-edge coalescer. When false, calls pass straight through to the base
-    /// implementation. Read on every save call — flipping this at runtime is safe.</summary>
+    /// <summary>When true, <c>SaveProfileAsync</c> routes through the trailing-edge
+    /// coalescer. When false, calls pass straight through to vanilla. Read on every save
+    /// call — flipping this at runtime is safe.</summary>
     public static volatile bool IsEnabled = false;
 
     public static void Apply(ProfileSaveDebouncerOptions options, ISptLogger<CompoundingPerfMod> logger)
@@ -20,7 +19,7 @@ public static class ProfileSaveDebouncer
         if (options.Enabled)
         {
             IsEnabled = true;
-            logger.Success("[CompoundingPerf/S1] profile-save coalescer ACTIVE — DI override of SaveServer in place, trailing-edge semantics");
+            logger.Success("[CompoundingPerf/S1] profile-save coalescer ACTIVE — trailing-edge semantics");
         }
         else
         {

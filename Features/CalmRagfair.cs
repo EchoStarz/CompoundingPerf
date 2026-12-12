@@ -1,102 +1,92 @@
-using SPTarkov.DI.Annotations;
-using SPTarkov.Server.Core.Generators;
-using SPTarkov.Server.Core.Models.Utils;
+using System.Reflection;
+using System.Reflection.Emit;
+using HarmonyLib;
+using SPTarkov.Common.Models.Logging;
 using SPTarkov.Server.Core.Servers;
-using SPTarkov.Server.Core.Services;
-using SPTarkov.Server.Core.Utils;
-using SPTarkov.Server.Core.Utils.Cloners;
 using CompoundingPerf.Telemetry;
 
 namespace CompoundingPerf.Features;
 
 /// <summary>
-/// S8 — Subclass of <see cref="RagfairServer"/> registered via SPT.DI's
-/// <see cref="Injectable.TypeOverride"/>. Vanilla's flea-offer expiry pass ends with
-/// <c>GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: true,
-/// compacting: true)</c> — a forced, blocking, compacting full collection that runs
-/// every time enough offers have expired, for the lifetime of the server. On large
-/// heaps that is a recurring multi-hundred-millisecond pause for every connected
-/// player (we measured ~1s for this exact GC shape during this mod's own development —
-/// it's why our post-raid GC feature was removed).
+/// S8 — removes the forced full GC from flea-offer expiry.
 ///
-/// <para>The .NET server GC promotes and compacts on its own schedule; an explicit
-/// blocking collect after offer churn trades a tiny, deferred reclamation benefit for
-/// a guaranteed, immediate stall. This override reproduces vanilla's
-/// <c>Update</c> sequence exactly — trader-offer refresh, expired-offer flagging,
-/// regeneration, cache invalidation — and simply omits the forced collect.</para>
+/// <para>Vanilla 4.1.6's private <c>RagfairServer.ProcessExpiredFleaOffers</c> still ends
+/// with <c>GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: true,
+/// compacting: true)</c>: a forced, blocking, compacting full collection that runs every
+/// time enough offers have expired, for the life of the server. On large heaps that is a
+/// recurring multi-hundred-millisecond stall for every connected player.</para>
 ///
-/// <para>The expiry logic is reimplemented (vanilla's is a private method) against the
-/// same public services vanilla calls, in the same order, with the same semantics:
-/// flag expired → check threshold → clone expired items BEFORE removal purges them →
-/// remove → regenerate from the clone.</para>
+/// <para>The 4.0 build re-implemented the whole expiry sequence in a DI subclass. 4.1
+/// sealed <c>RagfairServer</c>, so this is now a transpiler that swaps that single
+/// <c>GC.Collect</c> call for <see cref="MaybeCollect"/>. Everything else in the method
+/// stays vanilla's own IL, and with the flag off the original collect still runs.</para>
 /// </summary>
-[Injectable(TypeOverride = typeof(RagfairServer), TypePriority = 100)]
-public class CalmRagfairServer(
-    ISptLogger<RagfairServer>   logger,
-    TimeUtil                    timeUtil,
-    RagfairOfferService         ragfairOfferService,
-    RagfairCategoriesService    ragfairCategoriesService,
-    RagfairRequiredItemsService ragfairRequiredItemsService,
-    ServerLocalisationService   serverLocalisationService,
-    RagfairOfferGenerator       ragfairOfferGenerator,
-    RagfairOfferHolder          ragfairOfferHolder,
-    ConfigServer                configServer,
-    ICloner                     cloner)
-    : RagfairServer(
-        logger, timeUtil, ragfairOfferService, ragfairCategoriesService,
-        ragfairRequiredItemsService, serverLocalisationService,
-        ragfairOfferGenerator, ragfairOfferHolder, configServer, cloner)
+public static class CalmRagfair
 {
-    /// <summary>Kill-switch. False until OnLoad reads the config; while false,
-    /// <see cref="Update"/> defers to vanilla (including its forced GC).</summary>
     public static volatile bool IsEnabled;
 
-    private readonly TimeUtil                    _timeUtil = timeUtil;
-    private readonly RagfairOfferService         _offerService = ragfairOfferService;
-    private readonly RagfairRequiredItemsService _requiredItemsService = ragfairRequiredItemsService;
-    private readonly RagfairOfferGenerator       _offerGenerator = ragfairOfferGenerator;
-    private readonly RagfairOfferHolder          _offerHolder = ragfairOfferHolder;
-    private readonly ICloner                     _cloner = cloner;
+    /// <summary>Number of call sites the transpiler rewrote (expected: 1).</summary>
+    public static int ReplacedCallSites { get; private set; }
 
-    public override void Update()
+    private static readonly MethodInfo GcCollect = AccessTools.Method(typeof(GC), nameof(GC.Collect),
+        [typeof(int), typeof(GCCollectionMode), typeof(bool), typeof(bool)]);
+
+    private static readonly MethodInfo Replacement = AccessTools.Method(typeof(CalmRagfair), nameof(MaybeCollect));
+
+    public static MethodBase? TargetMethod() =>
+        AccessTools.Method(typeof(RagfairServer), "ProcessExpiredFleaOffers");
+
+    public static void Apply(RagfairCalmUpdatesOptions options, Harmony harmony, ISptLogger<CompoundingPerfMod> logger)
+    {
+        if (!options.Enabled)
+        {
+            logger.Info("[CompoundingPerf/S8] calm ragfair updates disabled in config");
+            return;
+        }
+
+        var target = TargetMethod();
+        if (target is null)
+        {
+            logger.Warning("[CompoundingPerf/S8] RagfairServer.ProcessExpiredFleaOffers not found — calm ragfair updates NOT applied");
+            return;
+        }
+
+        harmony.Patch(target, transpiler: new HarmonyMethod(typeof(CalmRagfair), nameof(Transpiler)));
+        if (ReplacedCallSites != 1)
+        {
+            logger.Warning($"[CompoundingPerf/S8] expected 1 forced GC.Collect in ProcessExpiredFleaOffers, found {ReplacedCallSites} — vanilla changed; feature inert");
+            return;
+        }
+
+        IsEnabled = true;
+        logger.Success("[CompoundingPerf/S8] calm ragfair updates ACTIVE — offer expiry runs without vanilla's forced blocking GC");
+    }
+
+    public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var count = 0;
+        foreach (var ins in instructions)
+        {
+            if (ins.Calls(GcCollect))
+            {
+                // Same signature, same stack shape — labels/blocks on the instruction are kept.
+                ins.opcode = OpCodes.Call;
+                ins.operand = Replacement;
+                count++;
+            }
+            yield return ins;
+        }
+        ReplacedCallSites = count;
+    }
+
+    /// <summary>Drop-in for vanilla's <c>GC.Collect(int, GCCollectionMode, bool, bool)</c>.</summary>
+    public static void MaybeCollect(int generation, GCCollectionMode mode, bool blocking, bool compacting)
     {
         if (!IsEnabled)
         {
-            base.Update();
+            GC.Collect(generation, mode, blocking, compacting);
             return;
         }
-
-        // Mirror of vanilla RagfairServer.Update():
-        RefreshTraderOffers();
-        ProcessExpiredFleaOffersWithoutForcedGC();
-        _requiredItemsService.InvalidateCache();
-    }
-
-    /// <summary>
-    /// Vanilla's private ProcessExpiredFleaOffers, minus the forced blocking GC.Collect.
-    /// Sequence and semantics otherwise identical — including cloning the expired offer
-    /// items BEFORE RemoveExpiredOffers purges them.
-    /// </summary>
-    private void ProcessExpiredFleaOffersWithoutForcedGC()
-    {
-        _offerHolder.FlagExpiredOffersAfterDate(_timeUtil.GetTimeStamp());
-
-        if (!_offerService.EnoughExpiredOffersExistToProcess())
-        {
-            return;
-        }
-
-        var expiredOfferItemsClone = _cloner.Clone(_offerHolder.GetExpiredOfferItems());
-
-        _offerService.RemoveExpiredOffers();
-
-        // Vanilla forces GC.Collect(MaxGeneration, Optimized, blocking: true, compacting: true)
-        // here. Deliberately omitted — see class doc.
         TelemetryHub.Increment("s8.ragfair.forced_gc_skipped");
-
-        if (expiredOfferItemsClone is not null)
-        {
-            _offerGenerator.GenerateDynamicOffers(expiredOfferItemsClone);
-        }
     }
 }

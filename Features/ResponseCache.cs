@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
+using HarmonyLib;
 using Microsoft.AspNetCore.Http;
-using SPTarkov.DI.Annotations;
-using SPTarkov.Server.Core.DI;
+using SPTarkov.Common.Models.Logging;
 using SPTarkov.Server.Core.Models.Common;
 using SPTarkov.Server.Core.Routers;
 using CompoundingPerf.Telemetry;
@@ -9,41 +9,31 @@ using CompoundingPerf.Telemetry;
 namespace CompoundingPerf.Features;
 
 /// <summary>
-/// S2 — Subclass of <see cref="HttpRouter"/> registered via SPT.DI's
-/// <see cref="Injectable.TypeOverride"/>. Caches responses for a whitelist of
-/// endpoints whose payloads are static after server load (item DB, handbook,
-/// hideout recipes, globals, etc.). Subsequent identical requests skip the entire
-/// router → static-router → controller chain and return the cached JSON directly.
+/// S2 — caches responses for a whitelist of endpoints whose payloads are static after
+/// server load. Repeat requests skip the router → static-router → callback chain.
 ///
-/// <para><b>Cacheability rules</b>: a request is cacheable iff
-/// <list type="number">
-///   <item>its path is in <see cref="DefaultCacheablePaths"/> (or the user's
-///         <see cref="ResponseCacheOptions.AdditionalPaths"/>), AND</item>
-///   <item>its body is empty or whitespace.</item>
-/// </list>
-/// We deliberately keep this conservative — anything with a non-empty body
-/// (POSTs carrying session-specific arguments) is treated as dynamic and
-/// passes through to the base router untouched.</para>
+/// <para><b>Cacheability rules</b>: a request is cacheable iff its path is in
+/// <see cref="DefaultCacheablePaths"/> (or the user's AdditionalPaths), its body is
+/// empty/whitespace, AND the router produced a plain <c>string</c>.</para>
 ///
-/// <para><b>Cache lifetime</b>: entries live until server shutdown. The whitelist
-/// is restricted to paths whose payloads are computed once at OnLoad and never
-/// mutated. If a path's payload can change at runtime, it must not be on the
-/// whitelist.</para>
+/// <para><b>SPT 4.1 note</b>: 4.1 now returns the large static payloads (items,
+/// handbook, globals, settings, customization, hideout areas/recipes, locations, trader
+/// settings) as a <c>StreamedJsonBody</c> that serializes the live data straight to the
+/// response stream instead of building one giant string. Those pass through untouched:
+/// caching the wrapper would save nothing, and caching its bytes would mean
+/// re-implementing SPT's response envelope. The paths stay listed because they are
+/// still pure reads for S11, and they get cached automatically if a future SPT
+/// version returns strings for them again.</para>
 ///
-/// <para><b>Other-mod compatibility</b>: the first request for a cacheable path
-/// runs through <c>base.GetResponse</c> exactly like vanilla, so any other mod's
-/// Harmony patches or router-chain modifications are observed and baked into the
-/// cached response. Subsequent requests return that same response. The order of
-/// mod loading doesn't change cache contents.</para>
+/// <para><b>Other-mod compatibility</b>: the first request for a cacheable path runs the
+/// full vanilla chain, so other mods' patches and router changes are captured in the
+/// cached response.</para>
 /// </summary>
-[Injectable(TypeOverride = typeof(HttpRouter), TypePriority = 100)]
-public class CachingHttpRouter : HttpRouter
+public static class ResponseCache
 {
     /// <summary>
-    /// Paths whose responses are static after server load. Conservative list —
-    /// every entry is a global-data endpoint (same response for every session
-    /// regardless of caller). Per-session endpoints (profile/info, quest/list,
-    /// customization/storage, etc.) are excluded.
+    /// Paths whose responses are static after server load. Conservative list — every
+    /// entry is a global-data endpoint (same response for every session).
     /// </summary>
     public static readonly HashSet<string> DefaultCacheablePaths = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -64,82 +54,104 @@ public class CachingHttpRouter : HttpRouter
         "/client/prestige/list",
     };
 
-    // Case-insensitive comparer to match _activePaths semantics. Without it, different
-    // case variants of the same path (e.g. /client/items vs /client/ITEMS) would each
-    // get their own cache entry — small memory bloat + cache miss on variant casing.
-    private readonly ConcurrentDictionary<string, string> _cache = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _activePaths = DefaultCacheablePaths;
-    private bool _enabled = false;
+    // Case-insensitive to match the whitelist — case variants share one entry.
+    private static readonly ConcurrentDictionary<string, string> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static HashSet<string> _activePaths = DefaultCacheablePaths;
+    public static volatile bool IsEnabled;
 
-    public CachingHttpRouter(
-        IEnumerable<StaticRouter>  staticRouters,
-        IEnumerable<DynamicRouter> dynamicRoutes)
-        : base(staticRouters, dynamicRoutes)
+    public static void Configure(ResponseCacheOptions options)
     {
-    }
-
-    /// <summary>Called by <see cref="CompoundingPerfMod.OnLoad"/> to wire up config.
-    /// Until this runs the cache is inert — every call passes through to base.</summary>
-    public void Configure(ResponseCacheOptions options)
-    {
-        _enabled = options.Enabled;
+        Cache.Clear();
+        _activePaths = DefaultCacheablePaths;
         if (options.AdditionalPaths is { Count: > 0 })
         {
             _activePaths = new HashSet<string>(DefaultCacheablePaths, StringComparer.OrdinalIgnoreCase);
-            foreach (var p in options.AdditionalPaths) _activePaths.Add(p);
+            foreach (var p in options.AdditionalPaths)
+            {
+                _activePaths.Add(p);
+            }
+        }
+        IsEnabled = options.Enabled;
+    }
+
+    public static bool IsCacheable(string? path, string? body) =>
+        path is not null && string.IsNullOrWhiteSpace(body) && _activePaths.Contains(path);
+
+    public static bool TryGet(string path, out string response) => Cache.TryGetValue(path, out response!);
+
+    /// <summary>Stores only non-empty string responses — error responses are typically
+    /// empty and would poison the cache; streamed bodies are never cached.</summary>
+    public static void Store(string path, object? response)
+    {
+        if (response is string { Length: > 0 } s)
+        {
+            Cache.TryAdd(path, s);
         }
     }
 
-    // S14 (memoized route dispatch) lived here and was REMOVED before release: routing
-    // through a behavior-mirror of GetResponse/HandleRoute changed the
-    // /launcher/server/connect response under FIKA (raw 0.0.0.0 backendUrl instead of
-    // the rewritten one → the game client cannot connect). The mechanism behind the
-    // rewrite was never fully identified, which is exactly why a feature whose entire
-    // contract is "behavior-identical routing" cannot ship.
+    public static int CachedEntryCount => Cache.Count;
+}
 
-    public override async ValueTask<string> GetResponse(HttpRequest req, MongoId sessionID, string body)
+/// <summary>
+/// Patch on <see cref="HttpRouter.GetResponseObjectAsync"/> — the single entry point
+/// every routed SPT request passes through. Serves S2 (cache) and S11 (dirty marking).
+/// </summary>
+public static class ResponseCachePatch
+{
+    public static void Apply(Harmony harmony, ISptLogger<CompoundingPerfMod> logger)
     {
-        // S11 hook: this override sees every routed request, which makes it the natural
-        // place to track per-session dirtiness for the save-skip feature. Pure-read
-        // paths are filtered inside MarkRequest; everything else flags the session.
-        ProfileDirtyTracker.MarkRequest(sessionID, req.Path.Value);
-
-        if (!_enabled || !IsCacheable(req, body))
+        var target = AccessTools.Method(typeof(HttpRouter), nameof(HttpRouter.GetResponseObjectAsync));
+        if (target is null)
         {
-            return await base.GetResponse(req, sessionID, body);
+            logger.Warning("[CompoundingPerf/S2+S11] HttpRouter.GetResponseObjectAsync not found — response cache and request dirty-marking NOT applied");
+            ResponseCache.IsEnabled = false;
+            ProfileDirtyTracker.IsEnabled = false; // can't see requests → skipping would be unsafe
+            return;
+        }
+        harmony.Patch(target,
+            prefix:  new HarmonyMethod(typeof(ResponseCachePatch), nameof(Prefix)),
+            postfix: new HarmonyMethod(typeof(ResponseCachePatch), nameof(Postfix)));
+    }
+
+    public static bool Prefix(HttpRequest req, MongoId sessionID, string body, ref ValueTask<object> __result, out string? __state)
+    {
+        __state = null;
+        var path = req.Path.Value;
+
+        // S11: flag the requester, and remember for the rest of this request's async
+        // flow whether it may mutate — GetProfile lookups made under it mark their
+        // target session dirty too (cross-session changes; see ProfileDirtyTracker).
+        ProfileDirtyTracker.InMutatingRequest.Value = ProfileDirtyTracker.MarkRequest(sessionID, path);
+
+        if (!ResponseCache.IsEnabled || !ResponseCache.IsCacheable(path, body))
+        {
+            return true;
         }
 
-        var key = req.Path.Value!;
-
-        if (_cache.TryGetValue(key, out var cached))
+        if (ResponseCache.TryGet(path!, out var cached))
         {
             TelemetryHub.Increment("s2.response_cache.hits");
-            return cached;
+            __result = new ValueTask<object>(cached);
+            return false;
         }
 
         TelemetryHub.Increment("s2.response_cache.misses");
-        var response = await base.GetResponse(req, sessionID, body);
+        __state = path;
+        return true;
+    }
 
-        // Cache only non-null, non-empty responses — error responses are typically empty
-        // strings and would poison the cache if stored.
-        if (!string.IsNullOrEmpty(response))
+    public static void Postfix(ref ValueTask<object> __result, string? __state)
+    {
+        if (__state is not null)
         {
-            _cache.TryAdd(key, response);
+            __result = StoreWhenDone(__result, __state);
         }
+    }
+
+    private static async ValueTask<object> StoreWhenDone(ValueTask<object> pending, string path)
+    {
+        var response = await pending;
+        ResponseCache.Store(path, response);
         return response;
     }
-
-    private bool IsCacheable(HttpRequest req, string body)
-    {
-        if (!string.IsNullOrWhiteSpace(body)) return false;
-        var path = req.Path.Value;
-        return path is not null && _activePaths.Contains(path);
-    }
-
-    /// <summary>Test seam — lets unit tests verify the decision logic without spinning up DI.</summary>
-    public bool IsCacheableForTesting(string path, string body) =>
-        string.IsNullOrWhiteSpace(body) && _activePaths.Contains(path);
-
-    /// <summary>Test seam — count entries currently cached.</summary>
-    public int CachedEntryCount => _cache.Count;
 }

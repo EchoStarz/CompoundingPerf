@@ -16,9 +16,11 @@ internal static class ConfigLoader
         var pluginDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!;
         // BepInEx\plugins\<this>\..\..\..  → SPT root
         var sptRoot = Path.GetFullPath(Path.Combine(pluginDir, "..", "..", ".."));
-        var serverModConfig = Path.Combine(sptRoot, "SPT", "user", "mods", "CompoundingPerf", "config.json");
+        // SPT 4.1 keeps the server under SPT_Runtime\ (4.0 used SPT\).
+        var serverDir       = Path.Combine(sptRoot, "SPT_Runtime");
+        var serverModConfig = Path.Combine(serverDir, "user", "mods", "CompoundingPerf", "config.json");
         var sidecarConfig   = Path.Combine(pluginDir, "config.json");
-        var logsDir         = Path.Combine(sptRoot, "SPT", "user", "logs");
+        var logsDir         = Path.Combine(serverDir, "user", "logs");
 
         var path = File.Exists(serverModConfig) ? serverModConfig
                  : File.Exists(sidecarConfig)   ? sidecarConfig

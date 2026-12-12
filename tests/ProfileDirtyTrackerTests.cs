@@ -1,5 +1,7 @@
 using CompoundingPerf.Features;
 using SPTarkov.Server.Core.Models.Common;
+using SPTarkov.Server.Core.Models.Eft.Profile;
+using SPTarkov.Server.Core.Models.Spt.Dialog;
 using Xunit;
 
 namespace CompoundingPerf.Tests;
@@ -98,5 +100,62 @@ public class ProfileDirtyTrackerTests
         ProfileDirtyTracker.IsEnabled = false;
         Assert.False(ProfileDirtyTracker.MaySkipSave(s));
         ProfileDirtyTracker.IsEnabled = true;
+    }
+
+    // --- FIKA 2.4.6 cross-player writes -------------------------------------------------
+
+    [Fact]
+    public void GetProfiles_under_mutating_request_dirties_every_returned_profile()
+    {
+        // FIKA chat: sender's request enumerates all profiles and writes the recipient's mailbox.
+        var sender = NewSession();
+        var recipient = NewSession();
+        ProfileDirtyTracker.OnRealSaveStarting(sender);
+        ProfileDirtyTracker.OnRealSaveStarting(recipient);
+
+        ProfileDirtyTracker.InMutatingRequest.Value = true;
+        try
+        {
+            ProfileDirtyTracker.GetProfilesPostfix(new Dictionary<MongoId, SptProfile>
+            {
+                [sender] = null!,
+                [recipient] = null!,
+            });
+        }
+        finally
+        {
+            ProfileDirtyTracker.InMutatingRequest.Value = false;
+        }
+
+        Assert.False(ProfileDirtyTracker.MaySkipSave(recipient));
+        Assert.False(ProfileDirtyTracker.MaySkipSave(sender));
+    }
+
+    [Fact]
+    public void GetProfiles_outside_a_request_does_not_dirty()
+    {
+        // Vanilla's per-tick DialogueController.Update enumerates every profile from a
+        // timer — it must not defeat the skip for everyone.
+        var s = NewSession();
+        ProfileDirtyTracker.OnRealSaveStarting(s);
+
+        ProfileDirtyTracker.InMutatingRequest.Value = false;
+        ProfileDirtyTracker.GetProfilesPostfix(new Dictionary<MongoId, SptProfile> { [s] = null! });
+
+        Assert.True(ProfileDirtyTracker.MaySkipSave(s));
+    }
+
+    [Fact]
+    public void Mail_delivery_dirties_recipient_even_outside_a_request()
+    {
+        // FIKA web API (fika/api/senditem) runs outside SPT's HttpRouter and never saves
+        // the recipient explicitly.
+        var recipient = NewSession();
+        ProfileDirtyTracker.OnRealSaveStarting(recipient);
+
+        ProfileDirtyTracker.InMutatingRequest.Value = false;
+        ProfileDirtyTracker.SendMailPostfix(new SendMessageDetails { RecipientId = recipient });
+
+        Assert.False(ProfileDirtyTracker.MaySkipSave(recipient));
     }
 }

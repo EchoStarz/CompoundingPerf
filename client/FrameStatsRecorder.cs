@@ -28,7 +28,7 @@ namespace CompoundingPerf.Client;
 /// <c>HideoutGameWorld</c>. Raid end is detected via a postfix on
 /// <c>GameWorld.OnDestroy</c>, which finalizes the buffer into one JSON stats line
 /// (map, population, avg FPS, 1%/0.1% lows, hitch counts, worst spike) appended to
-/// <c>SPT/user/logs/CompoundingPerf-framestats.jsonl</c>.</para>
+/// <c>SPT_Runtime/user/logs/CompoundingPerf-framestats.jsonl</c>.</para>
 ///
 /// <para><b>Population context</b>: every 256 recorded frames (~2–4s) the alive-player
 /// list is sampled — peak concurrent count plus unique profile IDs seen across the

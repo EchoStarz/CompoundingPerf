@@ -4,7 +4,7 @@
   "MasterEnabled": true,
 
   "Server": {
-    "_ProfileSaveDebouncer_note": "DI override of SaveServer — coalesces save spam, trailing-edge guarantees no state loss. Set Enabled to false to revert to built-in SaveServer behavior.",
+    "_ProfileSaveDebouncer_note": "Patches SaveServer to coalesce save spam — trailing-edge guarantees no state loss. Set Enabled to false to revert to built-in SaveServer behavior.",
     "ProfileSaveDebouncer": {
       "Enabled": true
     },
@@ -13,11 +13,11 @@
       "Enabled": true,
       "AdditionalPaths": []
     },
-    "_ThreadSafeRandom_note": "DI-overrides SPT's RandomUtil to make its shared Random thread-safe. Pure correctness fix — no behavior change.",
+    "_ThreadSafeRandom_note": "No longer needed on SPT 4.1 — RandomUtil now uses the thread-safe RandomNumberGenerator upstream. Key kept for config compatibility; ignored.",
     "ThreadSafeRandom": {
       "Enabled": true
     },
-    "_ResponseSanitizer_note": "Replaces the five-regex-passes-per-HTTP-response ClearString with a single scan. Identical output, zero allocations on the common path.",
+    "_ResponseSanitizer_note": "No longer needed on SPT 4.1 — ClearString is a single-scan implementation upstream. Key kept for config compatibility; ignored.",
     "ResponseSanitizer": {
       "Enabled": true
     },
@@ -43,14 +43,14 @@
     "IsolatedBotRandomisation": {
       "Enabled": true
     },
-    "_CalmNotifier_note": "Websocket sends stop holding the global socket lock during network writes (one slow client no longer stalls the server), payloads serialize once per message, and the /notify long-poll releases its thread between checks instead of pinning one thread-pool thread per connected client. Most valuable for FIKA hosts.",
+    "_CalmNotifier_note": "The /notify long-poll releases its thread between checks instead of pinning one thread-pool thread per connected client (vanilla uses Thread.Sleep). Most valuable for FIKA hosts. (The 4.0 websocket-send fixes are upstream in SPT 4.1.)",
     "CalmNotifier": {
       "Enabled": true
     }
   },
 
   "Client": {
-    "_FrameStats_note": "Dev benchmark builds only (compiled with -p:Bench=true). Release builds contain no frame recorder and ignore this section entirely. In bench builds: per-raid stats line (map / population / avg / 1% low / 0.1% low / hitches / worst spike) appended to SPT/user/logs/CompoundingPerf-framestats.jsonl on raid end. Not gated by MasterEnabled, so it measures both sides of an A/B run.",
+    "_FrameStats_note": "Dev benchmark builds only (compiled with -p:Bench=true). Release builds contain no frame recorder and ignore this section entirely. In bench builds: per-raid stats line (map / population / avg / 1% low / 0.1% low / hitches / worst spike) appended to SPT_Runtime/user/logs/CompoundingPerf-framestats.jsonl on raid end. Not gated by MasterEnabled, so it measures both sides of an A/B run.",
     "FrameStats": {
       "Enabled": true,
       "WarmupSkipSeconds": 20

@@ -1,197 +1,112 @@
-using System.Net.WebSockets;
-using System.Text;
-using SPTarkov.DI.Annotations;
+using System.Runtime.CompilerServices;
+using HarmonyLib;
+using SPTarkov.Common.Models.Logging;
 using SPTarkov.Server.Core.Controllers;
-using SPTarkov.Server.Core.Helpers;
+using SPTarkov.Server.Core.Helpers.Server;
 using SPTarkov.Server.Core.Models.Common;
 using SPTarkov.Server.Core.Models.Eft.Ws;
-using SPTarkov.Server.Core.Models.Utils;
-using SPTarkov.Server.Core.Servers.Ws;
-using SPTarkov.Server.Core.Servers.Ws.Message;
-using SPTarkov.Server.Core.Services;
-using SPTarkov.Server.Core.Utils;
+using SPTarkov.Server.Core.Services.Server;
 using CompoundingPerf.Telemetry;
 
 namespace CompoundingPerf.Features;
 
-/// <summary>S13 control surface — one toggle for both notifier-path overrides below.</summary>
+/// <summary>
+/// S13 — calm <c>/notify</c> long-poll.
+///
+/// <para>Vanilla 4.1.6's <c>NotifierController.NotifyAsync</c> still runs
+/// <c>Task.Factory.StartNew</c> + <c>Thread.Sleep(300)</c> in a loop for up to 15 seconds,
+/// pinning one thread-pool thread per connected client near-permanently (the EFT client
+/// re-polls immediately after each response). With N FIKA players that's N pinned
+/// threads doing nothing, and thread-pool starvation delays every other request.</para>
+///
+/// <para>This prefix keeps the exact same observable behavior — 300ms poll interval, 15s
+/// timeout, same default-notification fallback — but uses <c>await Task.Delay</c>, which
+/// releases the thread between polls.</para>
+///
+/// <para>The 4.0 build also replaced the websocket send path (S13a). SPT 4.1 fixed all of
+/// that upstream — sockets snapshotted under the lock, one serialization per message,
+/// async sends behind a per-socket gate — so only the long-poll half remains.</para>
+/// </summary>
 public static class CalmNotifier
 {
     public static volatile bool IsEnabled;
 
-    public static void Apply(CalmNotifierOptions options, ISptLogger<CompoundingPerfMod> logger)
+    // NotifierController takes its dependencies via a primary constructor; the compiler
+    // stores them in these generated fields.
+    private static readonly AccessTools.FieldRef<NotifierController, NotificationService>? NotificationServiceRef =
+        TryFieldRef<NotificationService>("<notificationService>P");
+
+    private static readonly AccessTools.FieldRef<NotifierController, NotifierHelper>? NotifierHelperRef =
+        TryFieldRef<NotifierHelper>("<notifierHelper>P");
+
+    private const int PollInterval = 300;   // vanilla NotifierController.PollInterval
+    private const int Timeout = 15000;      // vanilla NotifierController.Timeout
+
+    public static void Apply(CalmNotifierOptions options, Harmony harmony, ISptLogger<CompoundingPerfMod> logger)
     {
-        IsEnabled = options.Enabled;
-        if (options.Enabled)
-        {
-            logger.Success("[CompoundingPerf/S13] calm notifier ACTIVE — websocket sends moved outside the global lock, long-polls release their threads");
-        }
-        else
+        if (!options.Enabled)
         {
             logger.Info("[CompoundingPerf/S13] calm notifier disabled in config");
-        }
-    }
-}
-
-/// <summary>
-/// S13a — Subclass of <see cref="SptWebSocketConnectionHandler"/> via DI
-/// <see cref="Injectable.TypeOverride"/>. Four source-verified defects in the vanilla
-/// send path:
-/// <list type="number">
-///   <item><c>SendMessageToAll</c> holds the global <c>_socketsLock</c> across every
-///     network write — one slow client stalls every connect/disconnect/IsConnected
-///     call on the server.</item>
-///   <item><c>GetSessionWebSocket</c> returns a LAZY LINQ iterator built over the
-///     sockets dictionary; the lock is released before enumeration, so the actual
-///     dictionary reads race with concurrent connects/disconnects.</item>
-///   <item>The payload is re-serialized once per socket (and per session in
-///     broadcasts) — vanilla's own comment acknowledges this.</item>
-///   <item><c>sendTask.Wait()</c> blocks the calling thread per send (kept deliberately
-///     — WebSocket requires one in-flight send per socket, and the callers are
-///     low-frequency notification pushes; what matters is that the wait now happens
-///     OUTSIDE the lock).</item>
-/// </list>
-/// <para>Both <c>_sockets</c> and <c>_socketsLock</c> are <c>protected</c>, so the
-/// override snapshots open sockets <i>under</i> the lock, serializes the payload once,
-/// and performs all network I/O after the lock is released.</para>
-/// </summary>
-// Lifetime must match vanilla SptWebSocketConnectionHandler
-// ([Injectable(InjectionType.Singleton)]) — a scoped override would hand MVC-scoped
-// consumers their own handler with an EMPTY socket list. See CoalescingSaveServer.
-[Injectable(InjectionType.Singleton, TypeOverride = typeof(SptWebSocketConnectionHandler), TypePriority = 100)]
-public class CalmWebSocketHandler(
-    ISptLogger<SptWebSocketConnectionHandler>  logger,
-    ServerLocalisationService                  serverLocalisationService,
-    JsonUtil                                   jsonUtil,
-    ProfileHelper                              profileHelper,
-    IEnumerable<ISptWebSocketMessageHandler>   messageHandlers)
-    : SptWebSocketConnectionHandler(logger, serverLocalisationService, jsonUtil, profileHelper, messageHandlers)
-{
-    private readonly ISptLogger<SptWebSocketConnectionHandler> _logger = logger;
-    private readonly ServerLocalisationService _localisation = serverLocalisationService;
-    private readonly JsonUtil _jsonUtil = jsonUtil;
-
-    public override void SendMessageToAll(WsNotificationEvent output)
-    {
-        if (!CalmNotifier.IsEnabled)
-        {
-            base.SendMessageToAll(output);
             return;
         }
 
-        // Serialize once for the whole broadcast.
-        var payload = Encoding.UTF8.GetBytes(_jsonUtil.Serialize(output, output.GetType()));
-
-        // Snapshot open sockets under the lock; do ALL network I/O outside it.
-        List<(MongoId session, WebSocket socket)> targets = [];
-        lock (_socketsLock)
+        var target = AccessTools.Method(typeof(NotifierController), nameof(NotifierController.NotifyAsync),
+            [typeof(MongoId), typeof(CancellationToken)]);
+        if (target is null || NotificationServiceRef is null || NotifierHelperRef is null)
         {
-            foreach (var (sessionId, sockets) in _sockets)
-            {
-                foreach (var ws in sockets.Values)
-                {
-                    if (ws.State == WebSocketState.Open)
-                    {
-                        targets.Add((sessionId, ws));
-                    }
-                }
-            }
-        }
-
-        TelemetryHub.Increment("s13.ws.broadcasts");
-        foreach (var (sessionId, socket) in targets)
-        {
-            SendPayload(sessionId, socket, payload);
-        }
-    }
-
-    public override void SendMessage(MongoId sessionID, WsNotificationEvent output)
-    {
-        if (!CalmNotifier.IsEnabled)
-        {
-            base.SendMessage(sessionID, output);
+            logger.Warning("[CompoundingPerf/S13] NotifierController layout changed — calm notifier NOT applied");
             return;
         }
 
-        var payload = Encoding.UTF8.GetBytes(_jsonUtil.Serialize(output, output.GetType()));
-
-        // Materialize the open sockets INSIDE the lock — fixes vanilla's lazy-iterator
-        // use-after-unlock race.
-        WebSocket[] targets;
-        lock (_socketsLock)
-        {
-            targets = _sockets.GetValueOrDefault(sessionID)?.Values.Where(s => s.State == WebSocketState.Open).ToArray() ?? [];
-        }
-
-        TelemetryHub.Increment("s13.ws.sends");
-        foreach (var socket in targets)
-        {
-            SendPayload(sessionID, socket, payload);
-        }
+        harmony.Patch(target, prefix: new HarmonyMethod(typeof(CalmNotifier), nameof(NotifyPrefix)));
+        IsEnabled = true;
+        logger.Success("[CompoundingPerf/S13] calm notifier ACTIVE — /notify long-polls release their threads between checks");
     }
 
-    private void SendPayload(MongoId sessionId, WebSocket socket, byte[] payload)
+    public static bool NotifyPrefix(NotifierController __instance, MongoId sessionId, CancellationToken cancellationToken,
+        ref Task<List<WsNotificationEvent>> __result)
     {
-        try
+        if (!IsEnabled)
         {
-            // One in-flight send per socket is a WebSocket protocol requirement; the
-            // synchronous wait preserves vanilla's per-socket ordering — but now runs
-            // outside the global lock, so it can't stall the rest of the server.
-            socket.SendAsync(payload, WebSocketMessageType.Text, true, CancellationToken.None).Wait();
-        }
-        catch (Exception err)
-        {
-            _logger.Error(_localisation.GetText("websocket-message_send_failed_with_error", err.Message), err);
-        }
-    }
-}
-
-/// <summary>
-/// S13b — Subclass of <see cref="NotifierController"/> via DI
-/// <see cref="Injectable.TypeOverride"/>. Vanilla's <c>NotifyAsync</c> long-poll runs
-/// <c>Task.Factory.StartNew</c> + <c>Thread.Sleep(300)</c> in a loop for up to 15
-/// seconds — pinning one thread-pool thread per connected client, near-permanently
-/// (the EFT client re-polls immediately after each response). With N FIKA players
-/// that's N pinned threads doing nothing.
-///
-/// <para>The override keeps the exact same observable behavior — 300ms poll interval,
-/// 15s timeout, same default-notification fallback — but uses <c>async</c>/<c>await
-/// Task.Delay</c>, which releases the thread between polls.</para>
-/// </summary>
-[Injectable(TypeOverride = typeof(NotifierController), TypePriority = 100)]
-public class CalmNotifierController(
-    HttpServerHelper    httpServerHelper,
-    NotifierHelper      notifierHelper,
-    NotificationService notificationService)
-    : NotifierController(httpServerHelper, notifierHelper, notificationService)
-{
-    private readonly NotifierHelper _notifierHelper = notifierHelper;
-    private readonly NotificationService _notificationService = notificationService;
-
-    public override async Task<List<WsNotificationEvent>> NotifyAsync(MongoId sessionId)
-    {
-        if (!CalmNotifier.IsEnabled)
-        {
-            return await base.NotifyAsync(sessionId);
+            return true;
         }
 
         TelemetryHub.Increment("s13.notifier.polls");
+        __result = PollAsync(NotificationServiceRef!(__instance), NotifierHelperRef!(__instance), sessionId, cancellationToken);
+        return false;
+    }
 
-        // Mirror of vanilla: PollInterval=300, Timeout=15000 (both protected consts on base).
+    private static async Task<List<WsNotificationEvent>> PollAsync(
+        NotificationService notificationService, NotifierHelper notifierHelper, MongoId sessionId, CancellationToken cancellationToken)
+    {
+        // Vanilla hands the token to Task.Factory.StartNew, so an already-cancelled
+        // request yields a cancelled task — mirror that.
+        cancellationToken.ThrowIfCancellationRequested();
+
         var counter = 0;
         while (counter < Timeout)
         {
-            if (_notificationService.Has(sessionId))
+            if (notificationService.Has(sessionId))
             {
-                var messages = _notificationService.Get(sessionId);
-                _notificationService.UpdateMessageOnQueue(sessionId, []);
+                var messages = notificationService.Get(sessionId);
+                notificationService.UpdateMessageOnQueue(sessionId, []);
                 return messages;
             }
 
             counter += PollInterval;
-            await Task.Delay(PollInterval); // releases the thread — vanilla pins it with Thread.Sleep
+            // Releases the thread — vanilla pins it with Thread.Sleep. If the request is
+            // aborted mid-poll we stop early instead of polling for a client that's gone.
+            await Task.Delay(PollInterval, cancellationToken).ConfigureAwait(false);
         }
 
-        return [_notifierHelper.GetDefaultNotification()];
+        return [notifierHelper.GetDefaultNotification()];
+    }
+
+    private static AccessTools.FieldRef<NotifierController, T>? TryFieldRef<T>(string name)
+    {
+        var field = AccessTools.Field(typeof(NotifierController), name);
+        return field is not null && field.FieldType == typeof(T)
+            ? AccessTools.FieldRefAccess<NotifierController, T>(field)
+            : null;
     }
 }
